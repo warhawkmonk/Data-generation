@@ -1,6 +1,6 @@
 import streamlit as st
 from streamlit_lottie import st_lottie 
-import regex as re
+# import regex as re
 from streamlit_js_eval import streamlit_js_eval
 from data_collector import *
 import json
@@ -36,7 +36,8 @@ with column2:
 
     if len(condition_capture['schema'])!=0 and len(condition_capture['textual_value'])==0:
         # condition_capture['prev_schema'] = condition_capture['schema']
-        condition_capture['textual_value']=relevent_value(str(condition_capture['schema']).lower(),50)
+        search_component = consume_llm_api(str(condition_capture['schema']).lower()+"\n Provide a short Google search query only, with no extra text.")
+        condition_capture['textual_value']=relevent_value(search_component,50)
     if len(condition_capture['schema'])!=0:
         html_page = condition_capture['textual_value'][1]
         textual_value = condition_capture['textual_value'][0]
@@ -126,11 +127,7 @@ with column1:
                             
                             start_page.progress((text_indexing + 1)*(100//condition_capture['count']), text="Operation in progress. Please wait.")
                         write.write(html_page[[i for i in html_page][text_indexing]],unsafe_allow_html=True)
-                            # print(dummy_value)
-                            # if smart_check(dummy_value)!=True:
-                            #     smart_value=verification(dummy_value)
-                            # if statement(condition_capture['schema'],smart_value):
-                            #     st.dataframe(smart_value)
+
                 condition_capture['current_append']={}
                 if len(smart_append)==0:
                     
