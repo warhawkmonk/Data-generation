@@ -39,8 +39,8 @@ def relevent_value(long_query,count=3):
     return values,html_values
 
 
-from langchain_community.llms import Ollama
-model=Ollama(model="llama3:latest",temperature=0.3)
+# from langchain_community.llms import Ollama
+# model=Ollama(model="llama3:latest",temperature=0.3)
 # agent_understanding = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
 # qa_model = pipeline('question-answering', model='deepset/roberta-base-squad2', tokenizer='deepset/roberta-base-squad2')
 
@@ -288,8 +288,8 @@ def agent_data_prep(value,query):
 
         # instructionto give commands to the agent
 
-        judgement = Ollama(model = "llama3:latest")
-        command = judgement.invoke(agent_instruction)
+        # judgement = Ollama(model = "llama3:latest")
+        # command = judgement.invoke(agent_instruction)
         
         end_result = agent_work_result(command,value)
         if "Now you can fill the remaining columns" in end_result:
