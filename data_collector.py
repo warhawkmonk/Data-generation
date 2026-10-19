@@ -22,21 +22,67 @@ def consume_llm_api(prompt, memory=None):
 
     return result.get("text", "")
 
+def fetch_page(url, timeout=10):
+    """Return (plain_text, cleaned_html) for a URL. Empty strings on failure."""
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=timeout)
+        resp.raise_for_status()
+    except requests.RequestException as e:
+        print(f"[Error fetching {url}: {e}]")
+        return "", ""
 
-def relevent_value(long_query,count=3):
-    results = wikipedia.search(long_query,results=count)
-    
-    wiki_wiki = wikipediaapi.Wikipedia(user_agent='MyProjectName (merlin@example.com)', language='en',extract_format=wikipediaapi.ExtractFormat.WIKI)
-    wiki_wiki_html = wikipediaapi.Wikipedia(user_agent='MyProjectName (merlin@example.com)', language='en',extract_format=wikipediaapi.ExtractFormat.HTML)
-    values={}
-    html_values={}
-    for result in results:
-        page_py = wiki_wiki.page(result)
-        page_html = wiki_wiki_html.page(result)
-        html_values[result]=page_html.text
+    # Skip PDFs, images, etc. (but don't skip if the server omits the header)
+    ctype = resp.headers.get("Content-Type", "").lower()
+    if ctype and "html" not in ctype:
+        return "", ""
 
-        values[result]=page_py.text
-    return values,html_values
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    # Remove non-content elements
+    for tag in soup(NON_CONTENT_TAGS):
+        tag.decompose()
+
+    text = soup.get_text(separator="\n", strip=True)
+    html = str(soup.body or soup)
+    return text, html
+
+
+def relevent_value(long_query, count=3):
+    import requests
+    from bs4 import BeautifulSoup
+    from ddgs import DDGS
+
+    HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; MyScraper/1.0)"}
+    NON_CONTENT_TAGS = ["script", "style", "noscript", "header", "footer", "nav", "aside"]
+    hits = DDGS().text(long_query, max_results=count)
+    print("Searching for:", [h["title"] for h in hits])
+
+    values = {}
+    html_values = {}
+    for hit in hits:
+        key = hit["title"]
+        if key in values:  # two results with the same title shouldn't overwrite each other
+            key = f'{hit["title"]} ({hit["href"]})'
+
+        text, html = fetch_page(hit["href"])
+        values[key] = text        # was: page_py.text
+        html_values[key] = html   # was: page_html.text
+    return values, html_values
+
+# def relevent_value(long_query,count=3):
+#     results = wikipedia.search(long_query,results=count)
+#     print("Searching for:",results)
+#     wiki_wiki = wikipediaapi.Wikipedia(user_agent='MyProjectName (merlin@example.com)', language='en',extract_format=wikipediaapi.ExtractFormat.WIKI)
+#     wiki_wiki_html = wikipediaapi.Wikipedia(user_agent='MyProjectName (merlin@example.com)', language='en',extract_format=wikipediaapi.ExtractFormat.HTML)
+#     values={}
+#     html_values={}
+#     for result in results:
+#         page_py = wiki_wiki.page(result)
+#         page_html = wiki_wiki_html.page(result)
+#         html_values[result]=page_html.text
+
+#         values[result]=page_py.text
+#     return values,html_values
 
 
 # from langchain_community.llms import Ollama
