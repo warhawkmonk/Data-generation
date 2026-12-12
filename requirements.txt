@@ -17,3 +17,7 @@ transformers
 PyPDF2
 sentence_transformers
 PyMuPDF
+beautifulsoup4
+ddgs
+pandas
+python-dotenv
