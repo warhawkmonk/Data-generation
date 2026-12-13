@@ -3,12 +3,21 @@ import html as html_lib
 import json
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlparse
 
 import requests
 from bs4 import BeautifulSoup
 from ddgs import DDGS
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AuthenticationError,
+    OpenAI,
+)
 
 try:
     from dotenv import load_dotenv
@@ -18,8 +27,114 @@ except ImportError:
     pass
 
 
-class LMStudioError(RuntimeError):
-    """Raised when LM Studio API communication or authentication fails."""
+class LLMAPIError(RuntimeError):
+    """Raised when LLM API communication or authentication fails."""
+
+
+# Backwards-compatible alias
+LMStudioError = LLMAPIError
+
+
+def _extract_domain(url):
+    if not url:
+        return "web"
+    try:
+        netloc = urlparse(str(url)).netloc.lower()
+        return netloc.removeprefix("www.") or "web"
+    except Exception:
+        return "web"
+
+
+class GenerationJob:
+    """Thread-safe background job state that persists across Streamlit reruns and tab switches."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.running: bool = False
+        self.stop_event = threading.Event()
+        self.stage: str = "idle"
+        self.progress_pct: int = 0
+        self.progress_text: str = "Ready — click Start processing to extract data."
+        self.current_agent_action: str = ""
+        self.live_card: dict | None = None
+        self.agent_sites: list[dict] = []
+        self.source_urls: dict[str, str] = {}
+        self.activity_log: list[dict[str, str]] = []
+        self.table_data: dict[str, list[str]] = {}
+        self.completed_schema: dict = {}
+        self.fetched_textual_value: tuple[dict, dict] | None = None
+        self.fetched_search_query: str = ""
+        self.error: str | None = None
+        self.thread: threading.Thread | None = None
+
+    def add_log(self, text: str, icon: str = ":material/radio_button_checked:") -> None:
+        timestamp = time.strftime("%H:%M:%S")
+        with self.lock:
+            self.activity_log.append({"time": timestamp, "icon": icon, "text": text})
+            if len(self.activity_log) > 100:
+                self.activity_log = self.activity_log[-100:]
+
+    def set_agent_action(self, action: str) -> None:
+        with self.lock:
+            self.current_agent_action = action
+
+    def upsert_agent_site(
+        self,
+        url: str,
+        title: str,
+        status: str,
+        chars: int = 0,
+        rows: int = 0,
+        domain: str | None = None,
+    ) -> None:
+        dom = domain or _extract_domain(url)
+        clean_title = (title or url or dom or "Web source").strip()
+        with self.lock:
+            for item in self.agent_sites:
+                same_url = bool(url) and item.get("url") == url
+                same_title = item.get("title") == clean_title
+                if same_url or same_title:
+                    item["status"] = status
+                    if url:
+                        item["url"] = url
+                    if dom and dom != "web":
+                        item["domain"] = dom
+                    if chars:
+                        item["chars"] = chars
+                    if rows:
+                        item["rows"] = rows
+                    return
+            self.agent_sites.append(
+                {
+                    "url": url or "",
+                    "domain": dom,
+                    "title": clean_title,
+                    "status": status,
+                    "chars": chars,
+                    "rows": rows,
+                }
+            )
+            if len(self.agent_sites) > 60:
+                self.agent_sites = self.agent_sites[-60:]
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {
+                "running": self.running,
+                "stage": self.stage,
+                "progress_pct": self.progress_pct,
+                "progress_text": self.progress_text,
+                "current_agent_action": self.current_agent_action,
+                "live_card": dict(self.live_card) if self.live_card else None,
+                "agent_sites": [dict(site) for site in self.agent_sites],
+                "source_urls": dict(self.source_urls),
+                "activity_log": [dict(entry) for entry in self.activity_log],
+                "table_data": {k: list(v) for k, v in self.table_data.items()},
+                "completed_schema": {k: list(v) for k, v in self.completed_schema.items()},
+                "fetched_textual_value": self.fetched_textual_value,
+                "fetched_search_query": self.fetched_search_query,
+                "error": self.error,
+            }
 
 
 HEADERS = {
@@ -34,19 +149,21 @@ HEADERS = {
 NON_CONTENT_TAGS = ["script", "style", "noscript", "header", "footer", "nav", "aside"]
 
 _LLM_CONFIG = {
-    "base_url": os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1"),
-    "model": os.getenv("LMSTUDIO_MODEL", "qwen/qwen3-vl-4b"),
+    "base_url": os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
+    "model": os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
     "api_key": (
-        os.getenv("LM_API_TOKEN")
-        or os.getenv("LMSTUDIO_API_KEY")
+        os.getenv("NVIDIA_API_KEY")
         or os.getenv("OPENAI_API_KEY")
-        or "lmstudio"
+        or ""
     ),
-    "temperature": float(os.getenv("LMSTUDIO_TEMPERATURE", "0.3")),
-    "context_limit_tokens": int(os.getenv("LMSTUDIO_CONTEXT_LIMIT", "10000")),
-    "max_tokens": int(os.getenv("LMSTUDIO_MAX_TOKENS", "2048")),
-    "timeout": int(os.getenv("LMSTUDIO_TIMEOUT", "120")),
-    "max_context_chars": int(os.getenv("LMSTUDIO_MAX_CONTEXT_CHARS", "18000")),
+    "temperature": float(os.getenv("NVIDIA_TEMPERATURE", "1.0")),
+    "top_p": float(os.getenv("NVIDIA_TOP_P", "0.95")),
+    "context_limit_tokens": int(os.getenv("NVIDIA_CONTEXT_LIMIT", "65536")),
+    "max_tokens": int(os.getenv("NVIDIA_MAX_TOKENS", "16384")),
+    "timeout": int(os.getenv("NVIDIA_TIMEOUT", "120")),
+    "max_context_chars": int(os.getenv("NVIDIA_MAX_CONTEXT_CHARS", "24000")),
+    "seed": int(os.getenv("NVIDIA_SEED", "42")),
+    "enable_thinking": os.getenv("NVIDIA_ENABLE_THINKING", "true").lower() in ("1", "true", "yes"),
 }
 
 
@@ -55,12 +172,15 @@ def configure_llm(
     model=None,
     api_key=None,
     temperature=None,
+    top_p=None,
     max_tokens=None,
     timeout=None,
     max_context_chars=None,
     context_limit_tokens=None,
+    seed=None,
+    enable_thinking=None,
 ):
-    """Update runtime LM Studio configuration."""
+    """Update runtime LLM API configuration."""
     if base_url is not None:
         _LLM_CONFIG["base_url"] = base_url.strip()
     if model is not None:
@@ -69,6 +189,8 @@ def configure_llm(
         _LLM_CONFIG["api_key"] = api_key.strip()
     if temperature is not None:
         _LLM_CONFIG["temperature"] = float(temperature)
+    if top_p is not None:
+        _LLM_CONFIG["top_p"] = float(top_p)
     if max_tokens is not None:
         _LLM_CONFIG["max_tokens"] = int(max_tokens)
     if timeout is not None:
@@ -77,15 +199,19 @@ def configure_llm(
         _LLM_CONFIG["max_context_chars"] = int(max_context_chars)
     if context_limit_tokens is not None:
         _LLM_CONFIG["context_limit_tokens"] = int(context_limit_tokens)
+    if seed is not None:
+        _LLM_CONFIG["seed"] = int(seed)
+    if enable_thinking is not None:
+        _LLM_CONFIG["enable_thinking"] = bool(enable_thinking)
 
 
 def get_llm_config():
-    """Return a copy of the active LM Studio configuration."""
+    """Return a copy of the active LLM API configuration."""
     return dict(_LLM_CONFIG)
 
 
 def _normalize_v1_base(base_url):
-    url = (base_url or "http://localhost:1234/v1").strip().rstrip("/")
+    url = (base_url or "https://integrate.api.nvidia.com/v1").strip().rstrip("/")
     if url.endswith("/chat/completions"):
         url = url[: -len("/chat/completions")]
     if url.endswith("/models"):
@@ -95,52 +221,80 @@ def _normalize_v1_base(base_url):
     return url
 
 
-def _build_headers(api_key=None):
-    token = (api_key if api_key is not None else _LLM_CONFIG["api_key"]).strip()
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    return headers
+def _resolve_api_key(api_key=None):
+    if api_key is not None and str(api_key).strip():
+        return str(api_key).strip()
+    configured = str(_LLM_CONFIG.get("api_key") or "").strip()
+    if configured:
+        return configured
+    try:
+        import streamlit as st
+
+        for key_name in ("NVIDIA_API_KEY", "OPENAI_API_KEY"):
+            val = st.secrets.get(key_name, "")
+            if val and str(val).strip():
+                return str(val).strip()
+        nvidia_section = st.secrets.get("nvidia", None)
+        if nvidia_section and hasattr(nvidia_section, "get"):
+            val = nvidia_section.get("api_key", "")
+            if val and str(val).strip():
+                return str(val).strip()
+    except Exception:
+        pass
+    return (
+        os.getenv("NVIDIA_API_KEY", "")
+        or os.getenv("OPENAI_API_KEY", "")
+    ).strip()
 
 
-def test_lmstudio_connection(base_url=None, model=None, api_key=None):
-    """Verify LM Studio server reachability, authentication, and available models."""
+def test_llm_connection(base_url=None, model=None, api_key=None):
+    """Verify OpenAI-compatible / NVIDIA NIM endpoint reachability, authentication, and model availability."""
     v1_base = _normalize_v1_base(base_url or _LLM_CONFIG["base_url"])
     target_model = (model or _LLM_CONFIG["model"]).strip()
-    headers = _build_headers(api_key)
+    token = _resolve_api_key(api_key)
 
-    try:
-        resp = requests.get(f"{v1_base}/models", headers=headers, timeout=10)
-    except requests.RequestException as exc:
-        return False, f"Cannot reach LM Studio at {v1_base}: {exc}", []
-
-    if resp.status_code == 401:
+    if not token:
         return (
             False,
-            "LM Studio requires an API token (401 Unauthorized). Enter your LM Studio API token in the sidebar or set LM_API_TOKEN.",
+            "No API key configured. Enter your NVIDIA API key in the sidebar or set NVIDIA_API_KEY in .streamlit/secrets.toml.",
             [],
         )
-    if not resp.ok:
-        return False, f"LM Studio returned HTTP {resp.status_code}: {resp.text}", []
 
+    client = OpenAI(base_url=v1_base, api_key=token, timeout=15.0)
     try:
-        data = resp.json()
-        models = [m.get("id", "") for m in data.get("data", []) if m.get("id")]
-    except ValueError:
-        models = []
+        resp = client.models.list()
+        models = [m.id for m in getattr(resp, "data", []) if getattr(m, "id", "")]
+    except AuthenticationError:
+        return (
+            False,
+            "Authentication failed (401 Unauthorized). Check your NVIDIA API key in the sidebar or .streamlit/secrets.toml.",
+            [],
+        )
+    except APIConnectionError as exc:
+        return False, f"Cannot reach API at {v1_base}: {exc}", []
+    except APITimeoutError:
+        return False, f"Connection timed out reaching {v1_base}.", []
+    except APIStatusError as exc:
+        return False, f"API returned HTTP {exc.status_code}: {exc.message}", []
+    except Exception as exc:
+        return False, f"Connection check failed: {exc}", []
 
     if models and target_model not in models:
         return (
             True,
-            f"Connected to LM Studio, but '{target_model}' was not listed in /v1/models (available: {', '.join(models)}).",
+            f"Connected to {v1_base}, though '{target_model}' was not listed in /v1/models (available: {len(models)} models).",
             models,
         )
 
-    return True, f"Connected to LM Studio ({v1_base}) with model '{target_model}'.", models
+    return True, f"Connected to {v1_base} with model '{target_model}'.", models
+
+
+# Backwards-compatible alias
+test_lmstudio_connection = test_llm_connection
 
 
 def _strip_thinking(text):
-    """Remove Qwen3 <think>...</think> reasoning blocks if present."""
+    """Remove <think>...</think> reasoning blocks if present."""
     if not text:
         return ""
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
@@ -251,19 +405,34 @@ def consume_llm_api(
     model=None,
     api_key=None,
     temperature=None,
+    top_p=None,
     max_tokens=None,
     timeout=None,
+    seed=None,
+    enable_thinking=None,
 ):
     """
-    Sends a prompt to LM Studio's OpenAI-compatible /v1/chat/completions endpoint
-    and returns the assistant response text.
+    Sends a prompt to the NVIDIA NIM / OpenAI-compatible chat completions endpoint
+    using streaming and returns the assistant response text.
     """
     v1_base = _normalize_v1_base(base_url or _LLM_CONFIG["base_url"])
-    endpoint = f"{v1_base}/chat/completions"
     active_model = (model or _LLM_CONFIG["model"]).strip()
-    headers = _build_headers(api_key)
+    token = _resolve_api_key(api_key)
+
+    if not token:
+        raise LLMAPIError(
+            "No API key configured. Enter your NVIDIA API key in the sidebar or set NVIDIA_API_KEY in .streamlit/secrets.toml."
+        )
 
     active_max_tokens = _LLM_CONFIG["max_tokens"] if max_tokens is None else int(max_tokens)
+    active_temperature = _LLM_CONFIG["temperature"] if temperature is None else float(temperature)
+    active_top_p = _LLM_CONFIG["top_p"] if top_p is None else float(top_p)
+    active_seed = _LLM_CONFIG["seed"] if seed is None else int(seed)
+    active_thinking = (
+        _LLM_CONFIG["enable_thinking"] if enable_thinking is None else bool(enable_thinking)
+    )
+    req_timeout = _LLM_CONFIG["timeout"] if timeout is None else float(timeout)
+
     ctx_limit = _LLM_CONFIG["context_limit_tokens"]
     memory_tokens = (
         sum(_estimate_tokens(str(m.get("content", ""))) for m in memory)
@@ -274,7 +443,9 @@ def consume_llm_api(
     max_prompt_chars = int(max_input_tokens * 2.8)
     safe_prompt = _trim_preserving_ends(str(prompt), max_prompt_chars)
 
-    def _post_chat(user_text, out_tokens):
+    client = OpenAI(base_url=v1_base, api_key=token, timeout=req_timeout)
+
+    def _stream_chat(user_text, out_tokens):
         messages = []
         if memory:
             if isinstance(memory, list):
@@ -283,55 +454,59 @@ def consume_llm_api(
                 messages.append({"role": "system", "content": str(memory)})
         messages.append({"role": "user", "content": user_text})
 
-        payload = {
-            "model": active_model,
-            "messages": messages,
-            "temperature": _LLM_CONFIG["temperature"] if temperature is None else temperature,
-            "max_tokens": out_tokens,
-            "stream": False,
-        }
-        req_timeout = _LLM_CONFIG["timeout"] if timeout is None else timeout
-
-        try:
-            return requests.post(endpoint, json=payload, headers=headers, timeout=req_timeout)
-        except requests.ConnectionError as exc:
-            raise LMStudioError(
-                f"Could not connect to LM Studio at {endpoint}. Make sure LM Studio's local server is running."
-            ) from exc
-        except requests.Timeout as exc:
-            raise LMStudioError(
-                f"LM Studio request timed out after {req_timeout}s for model '{active_model}'."
-            ) from exc
-        except requests.RequestException as exc:
-            raise LMStudioError(f"LM Studio request failed: {exc}") from exc
-
-    response = _post_chat(safe_prompt, active_max_tokens)
-
-    # If LM Studio still rejects for context length, retry once with tighter trimming
-    if response.status_code == 400 and any(
-        kw in response.text.lower() for kw in ("context", "n_ctx", "token", "exceed")
-    ):
-        retry_chars = max(1500, int(len(safe_prompt) * 0.6))
-        retry_tokens = min(active_max_tokens, 1024)
-        response = _post_chat(_trim_preserving_ends(safe_prompt, retry_chars), retry_tokens)
-
-    if response.status_code == 401:
-        raise LMStudioError(
-            "LM Studio rejected the request (401 Unauthorized). Provide your LM Studio API token in the sidebar or LM_API_TOKEN."
+        completion = client.chat.completions.create(
+            model=active_model,
+            messages=messages,
+            temperature=active_temperature,
+            top_p=active_top_p,
+            max_tokens=out_tokens,
+            seed=active_seed,
+            extra_body={"chat_template_kwargs": {"enable_thinking": active_thinking}},
+            stream=True,
         )
 
-    if not response.ok:
-        try:
-            err_msg = response.json().get("error", {}).get("message", response.text)
-        except ValueError:
-            err_msg = response.text
-        raise LMStudioError(f"LM Studio error ({response.status_code}): {err_msg}")
+        content_parts = []
+        for chunk in completion:
+            if not chunk.choices:
+                continue
+            delta_content = getattr(chunk.choices[0].delta, "content", None)
+            if delta_content is not None:
+                content_parts.append(delta_content)
+        return "".join(content_parts)
 
     try:
-        result = response.json()
-        content = result["choices"][0]["message"]["content"]
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
-        raise LMStudioError(f"Unexpected response format from LM Studio: {response.text[:500]}") from exc
+        content = _stream_chat(safe_prompt, active_max_tokens)
+    except AuthenticationError as exc:
+        raise LLMAPIError(
+            "API rejected the request (401 Unauthorized). Check your NVIDIA API key in the sidebar or .streamlit/secrets.toml."
+        ) from exc
+    except APIConnectionError as exc:
+        raise LLMAPIError(
+            f"Could not connect to LLM API at {v1_base}. Check your internet connection and Base URL."
+        ) from exc
+    except APITimeoutError as exc:
+        raise LLMAPIError(
+            f"LLM API request timed out after {req_timeout}s for model '{active_model}'."
+        ) from exc
+    except APIStatusError as exc:
+        err_text = str(exc.message or exc)
+        if exc.status_code == 400 and any(
+            kw in err_text.lower() for kw in ("context", "n_ctx", "token", "exceed", "length")
+        ):
+            try:
+                retry_chars = max(1500, int(len(safe_prompt) * 0.6))
+                retry_tokens = min(active_max_tokens, 8192)
+                content = _stream_chat(
+                    _trim_preserving_ends(safe_prompt, retry_chars), retry_tokens
+                )
+            except APIStatusError as retry_exc:
+                raise LLMAPIError(
+                    f"LLM API error ({retry_exc.status_code}): {retry_exc.message}"
+                ) from retry_exc
+        else:
+            raise LLMAPIError(f"LLM API error ({exc.status_code}): {err_text}") from exc
+    except Exception as exc:
+        raise LLMAPIError(f"LLM API request failed: {exc}") from exc
 
     return _strip_thinking(content)
 
@@ -398,7 +573,14 @@ def _fallback_wikipedia_pages(query, count=5):
     return values, html_values
 
 
-def relevent_value(long_query, count=15):
+def relevent_value(long_query, count=15, on_event=None, stop_event=None):
+    def _emit(event: dict):
+        if on_event is not None:
+            try:
+                on_event(event)
+            except Exception:
+                pass
+
     lines = [
         ln.strip().strip('"\'`')
         for ln in _strip_thinking(str(long_query)).splitlines()
@@ -409,25 +591,102 @@ def relevent_value(long_query, count=15):
     if not clean_query:
         return {}, {}
 
+    _emit({"type": "searching", "query": clean_query})
     hits = _search_ddgs(clean_query, count=count)
     print("Searching for:", [h.get("title", "") for h in hits])
+
+    hit_meta = []
+    for idx, hit in enumerate(hits):
+        url = hit.get("href") or ""
+        title = hit.get("title") or url or f"Result {idx + 1}"
+        hit_meta.append(
+            {
+                "index": idx,
+                "title": title,
+                "url": url,
+                "domain": _extract_domain(url),
+            }
+        )
+
+    if hit_meta:
+        _emit({"type": "hits_found", "query": clean_query, "hits": hit_meta})
 
     values = {}
     html_values = {}
     ordered_results = [None] * len(hits)
 
+    fetch_indices = [idx for idx, hit in enumerate(hits) if hit.get("href")]
+    visiting_queue = list(fetch_indices)
+    initial_batch = visiting_queue[:6]
+    remaining_queue = visiting_queue[6:]
+
+    for idx in initial_batch:
+        meta = hit_meta[idx]
+        _emit(
+            {
+                "type": "visiting",
+                "index": idx,
+                "total": len(hits),
+                "title": meta["title"],
+                "url": meta["url"],
+                "domain": meta["domain"],
+            }
+        )
+
     with ThreadPoolExecutor(max_workers=6) as executor:
         future_to_idx = {
-            executor.submit(fetch_page, hit["href"]): idx
-            for idx, hit in enumerate(hits)
-            if hit.get("href")
+            executor.submit(fetch_page, hits[idx]["href"]): idx
+            for idx in fetch_indices
         }
         for future in as_completed(future_to_idx):
+            if stop_event is not None and stop_event.is_set():
+                break
             idx = future_to_idx[future]
             try:
-                ordered_results[idx] = future.result()
+                res = future.result()
             except Exception:
-                ordered_results[idx] = ("", "")
+                res = ("", "")
+            ordered_results[idx] = res
+
+            text, _ = res if res else ("", "")
+            hit = hits[idx]
+            meta = hit_meta[idx]
+            if text.strip():
+                site_status = "saved"
+                char_len = len(text)
+            elif (hit.get("body") or "").strip():
+                site_status = "snippet"
+                char_len = len((hit.get("body") or "").strip())
+            else:
+                site_status = "skipped"
+                char_len = 0
+
+            _emit(
+                {
+                    "type": "fetched",
+                    "index": idx,
+                    "total": len(hits),
+                    "title": meta["title"],
+                    "url": meta["url"],
+                    "domain": meta["domain"],
+                    "status": site_status,
+                    "chars": char_len,
+                }
+            )
+
+            if remaining_queue:
+                next_idx = remaining_queue.pop(0)
+                next_meta = hit_meta[next_idx]
+                _emit(
+                    {
+                        "type": "visiting",
+                        "index": next_idx,
+                        "total": len(hits),
+                        "title": next_meta["title"],
+                        "url": next_meta["url"],
+                        "domain": next_meta["domain"],
+                    }
+                )
 
     full_entries = []
     snippet_entries = []
@@ -463,7 +722,22 @@ def relevent_value(long_query, count=15):
         html_values[key] = html
 
     if not values:
-        return _fallback_wikipedia_pages(clean_query, count=count)
+        _emit({"type": "wikipedia_fallback", "query": clean_query})
+        wiki_vals, wiki_html = _fallback_wikipedia_pages(clean_query, count=count)
+        for w_idx, (w_title, w_text) in enumerate(wiki_vals.items()):
+            _emit(
+                {
+                    "type": "fetched",
+                    "index": w_idx,
+                    "total": len(wiki_vals),
+                    "title": w_title,
+                    "url": f"https://en.wikipedia.org/wiki/{w_title.replace(' ', '_')}",
+                    "domain": "en.wikipedia.org",
+                    "status": "saved",
+                    "chars": len(w_text),
+                }
+            )
+        return wiki_vals, wiki_html
 
     return values, html_values
 
@@ -520,7 +794,7 @@ def _normalize_schema_dict(access_value, schema):
     return normalized
 
 
-def actual_value(textual_value, schema):
+def actual_value(textual_value, schema, on_page_start=None, on_page_result=None):
     schema_template = json.dumps(schema)
     instructions = (
         "\n\nPlease fill the following JSON schema with relevant data extracted from the text above.\n"
@@ -533,24 +807,36 @@ def actual_value(textual_value, schema):
         "5. Do not include any explanation, notes, or helper text.\n"
     )
     max_chars = _available_context_chars(instructions)
+    total_pages = len(textual_value)
 
-    for page_key in textual_value:
+    for idx, page_key in enumerate(textual_value):
+        if on_page_start is not None:
+            on_page_start(idx, total_pages, page_key)
+
         page_text = str(textual_value[page_key])[:max_chars]
         formatted_result = f"{page_text}{instructions}"
         raw_output = consume_llm_api(formatted_result)
 
+        repaired_used = False
         access_value = _extract_dict_from_text(raw_output)
         if access_value is None:
             try:
                 repaired = construction_edit(raw_output, schema)
                 access_value = _extract_dict_from_text(repaired)
+                repaired_used = True
             except LMStudioError:
                 raise
             except Exception:
                 access_value = None
 
         if isinstance(access_value, dict):
-            yield _normalize_schema_dict(access_value, schema)
+            normalized = _normalize_schema_dict(access_value, schema)
+            if on_page_result is not None:
+                row_count = max((len(v) for v in normalized.values()), default=0)
+                on_page_result(idx, total_pages, page_key, row_count, repaired_used)
+            yield normalized
+        elif on_page_result is not None:
+            on_page_result(idx, total_pages, page_key, 0, repaired_used)
 
 
 def context_data_relevancy(value, context):
@@ -683,7 +969,7 @@ def missing_value_completion(store, value):
     return value
 
 
-def verification(value, max_queries=3, on_status=None):
+def verification(value, max_queries=3, on_status=None, on_event=None):
     if full_alignment(value):
         return value
 
@@ -722,7 +1008,7 @@ def verification(value, max_queries=3, on_status=None):
         print("Auto-fill search:", q_norm)
         if on_status is not None:
             on_status(q_norm, missing_keys)
-        store = relevent_value(q_norm, count=4)[0]
+        store = relevent_value(q_norm, count=4, on_event=on_event)[0]
         if store:
             missing_value_completion(store, value)
         if full_alignment(value):

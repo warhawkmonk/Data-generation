@@ -1,3 +1,5 @@
 api.py
 env
+.env
 exp.ipynb
+.streamlit/secrets.toml
